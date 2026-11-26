@@ -38,6 +38,11 @@ try:
 except ImportError:
     PelicanCredmon = None
 
+try:
+    from credmon.CredentialMonitors.MytokenCredmon import MytokenCredmon
+except ImportError:
+    MytokenCredmon = None
+
 from credmon.utils import parse_args, setup_logging, get_cred_dir, drop_pid, credmon_incomplete, credmon_complete, create_credentials, is_valid_provider_name
 
 
@@ -117,11 +122,11 @@ def start_credmon_process(q, cred_dir, args):
 
     # Each credmon needs to "stay in its lane" and be told which service providers to use.
     # - Administrators must spell out the provider configuration for the OAuth2 and Local credmons.
-    # - Users can specify arbitrary provider names and configurations for the Vault credmon
+    # - Users can specify arbitrary provider names and configurations for the Vault and MyToken credmons
     # For backward compat, if the providers aren't explicitly set, we use the following algorithm:
     # - If it's `scitokens`, we assume it is a local credmon.
     # - If config knob `FOO_CLIENT_ID` is non-empty, then we assume it's the OAuth2 credmon.
-    # - Otherwise, it's the Vault credmon's.
+    # - Otherwise, it's the Vault credmon's (or the MyToken credmon's, if enabled).
 
     # The local credmon historically had a single provider; the Vault and OAuth credmon assumed they provided all tokens.
     local_provider_names = set(filter(None, re.compile(r"[\s,]+").split(htcondor.param.get("LOCAL_CREDMON_PROVIDER_NAMES", ""))))
@@ -154,6 +159,13 @@ def start_credmon_process(q, cred_dir, args):
     elif VaultCredmon is not None:
         credmons.append(VaultCredmon(providers=vault_provider_names, cred_dir=cred_dir, args=args))
 
+    mytoken_provider_names = set(filter(None, re.compile(r"[\s,]+").split(htcondor.param.get("MYTOKEN_CREDMON_PROVIDER_NAMES", "*"))))
+    if MytokenCredmon is None and mytoken_provider_names and mytoken_provider_names != {"*"}:
+        logger.warning("Mytoken credmon is configured via `MYTOKEN_CREDMON_PROVIDER_NAMES` but the Mytoken credmon is not installed")
+        mytoken_provider_names = set()
+    elif MytokenCredmon is not None:
+        credmons.append(MytokenCredmon(providers=mytoken_provider_names, cred_dir=cred_dir, args=args))
+
     # Check for overlapping credmons and invalid provider names
     credmons_provider_names = {
         "local": local_provider_names,
@@ -161,6 +173,7 @@ def start_credmon_process(q, cred_dir, args):
         "client": client_provider_names,
         "pelican": pelican_provider_names,
         "vault": vault_provider_names,
+        "mytoken": mytoken_provider_names,
     }
     checked_credmon_provider_names = {}
     for credmon, provider_names in credmons_provider_names.items():

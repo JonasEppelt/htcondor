@@ -113,6 +113,25 @@ class vaulthost(tokenhost):
         return resp
 
 
+# Mytoken servers use POST requests with a JSON body; any non-200 reply
+# is converted into an exception carrying the server's error description.
+class mytokenhost(tokenhost):
+    def send(self, method, path, body, headers, fields):
+        resp = self.pool.request(method, path, body=body, headers=headers, retries=0)
+        if resp.status != 200:
+            errormsg = 'HTTP %d' % resp.status
+            try:
+                errdata = json.loads(resp.data.decode())
+                if 'error' in errdata:
+                    errormsg = errdata['error']
+                    if 'error_description' in errdata:
+                        errormsg += ': ' + errdata['error_description']
+            except Exception:
+                pass
+            raise urllib3.exceptions.HTTPError(errormsg)
+        return resp
+
+
 class TopFileCredmon(AbstractCredentialMonitor):
     """
     Base class for credential monitors that read a long-lived secret plus
