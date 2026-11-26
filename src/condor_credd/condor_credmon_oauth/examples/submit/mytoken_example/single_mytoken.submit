@@ -1,0 +1,19 @@
+executable = /bin/sleep
+arguments = 300
+transfer_executable = false
+
+# Request an OIDC access token brokered by a mytoken server for the
+# "myissuer" service. The mytoken credmon will refresh the short-lived
+# access token in $_CONDOR_CREDS/myissuer.use for the lifetime of the job.
+use_oauth_services = myissuer
+
+# Optional: request a second, weakened token with reduced scope and a
+# specific audience. The "handle" suffix is appended to the credential
+# filename: $_CONDOR_CREDS/myissuer_read.use
+myissuer_oauth_permissions_read = read:/public
+myissuer_oauth_resource_read = https://datastore.example.edu/
+
+# Successful submission will result in tokens:
+# $_CONDOR_CREDS/myissuer.use
+# $_CONDOR_CREDS/myissuer_read.use
+queue

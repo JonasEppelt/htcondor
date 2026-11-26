@@ -1,0 +1,489 @@
+#!/bin/bash
+#
+# Obtain and store condor credentials for each given mytoken service.
+# Can be run automatically from condor_submit when configured as
+#   SEC_CREDENTIAL_MYTOKEN_STORER.
+#
+# This script mirrors condor_vault_storer but talks to a mytoken server
+# (https://mytoken-docs.data.kit.edu/) instead of a vault instance. The
+# long-lived secret stored in the credd is a mytoken (a restricted,
+# optionally-rotating OIDC refresh-token surrogate); the credmon
+# (MytokenCredmon) exchanges it for short-lived OIDC access tokens via
+# the mytoken server's /api/v0/token/access endpoint.
+
+ME="${0##*/}"
+
+ARGS=("$@")
+
+# When condor_submit launches this the cursor is not at the beginning
+#   of a new line, so always send a newline before anything else to
+#   stdout or stderr.
+NEWLINENEEDED=true
+newlineifneeded()
+{
+    if $NEWLINENEEDED; then
+        echo
+        NEWLINENEEDED=false
+    fi
+}
+
+usage()
+{
+    newlineifneeded
+    echo "Usage: $ME [-vd] oauth_service ..."
+    echo "  -v shows more progress than normal"
+    echo "  -d shows a lot of debug information"
+    echo "  Each oauth_service is an issuer optionally followed by underscore and role"
+    echo "  Options may be added to each oauth_service:"
+    echo "    &handle=<name>       A name to be added to the credential"
+    echo "    &scope=<scopes>      A comma-separated list of scopes to request"
+    echo "    &audience=<audience> A token audience to request"
+    echo "    &options=<args>      Extra arguments (JSON) merged into the mytoken request"
+    exit 1
+} >&2
+
+fatal()
+{
+    newlineifneeded
+    echo "$ME: $@"
+    if [ "$VERBOSE" = "" ]; then
+        echo "  More details might be available by running"
+        echo "    $ME -v $(printf '"%s" ' "${ARGS[@]}")"
+    fi
+    exit 1
+} >&2
+
+verbose()
+{
+    if [ -n "$VERBOSE" ]; then
+        newlineifneeded
+        echo "$@"
+    fi >&2
+}
+
+CONDOROPTS="`condor_config_val SEC_CREDENTIAL_MYTOKEN_STORER_OPTS 2>/dev/null`"
+VERBOSE=
+parseopts()
+{
+    unset OPTIND
+    while getopts "dv" opt; do
+        case ${opt} in
+            d) VERBOSE="-d";;
+            v) VERBOSE="-v";;
+            \?) usage;;
+        esac
+    done
+}
+parseopts $CONDOROPTS
+parseopts "$@"
+shift $((OPTIND -1))
+
+if [ "$#" = 0 ]; then
+    usage
+fi
+
+STOREOUT=/dev/null
+if [ "" != "$VERBOSE" ]; then
+    STOREOUT=/dev/stdout
+fi
+
+# make sure we can find condor_store_cred
+PATH=/usr/sbin:$PATH
+
+# CONDOR_MYTOKEN_STORER_USER can be set by a service that needs to
+# impersonate different users, assuming the service has tokens for the users.
+STOREUSER=""
+if [ -n "$CONDOR_MYTOKEN_STORER_USER" ]; then
+    STOREUSER=" -u $CONDOR_MYTOKEN_STORER_USER"
+fi
+
+# Cache the long-lived mytoken JWT per (uid, service) so we don't force the
+# user through the OIDC flow on every submit. The credmon reads the same
+# value out of the credd store; this file is just to avoid re-bootstrapping.
+ID="${CONDOR_MYTOKEN_STORER_ID:-u`id -u`}"
+MTOKEN="/tmp/mt_$ID"
+
+NL="
+"
+
+# These two functions depend on some variables that are set in the loop below,
+# but they do not need to be defined multiple times so they are outside of
+# the loop.
+querycred() {
+    STORENAME="$1"
+    verbose "Checking if $@ credentials exist"
+    STOREMSG="`condor_store_cred query-oauth$STOREUSER -s "$@" >$STOREOUT 2>&1`"
+    case $? in
+        0) ;;
+        1)  if [ -n "$STOREMSG" ]; then
+                verbose "$STOREMSG"
+            fi
+            return 1
+            ;;
+        2) fatal "Credentials exist that do not match the request.
+They can be removed by
+  condor_store_cred delete-oauth$STOREUSER -s $STORENAME
+but make sure no other job is using them."
+            ;;
+        *) fatal "${STOREMSG}${NL}Querying condor credentials failed";;
+    esac
+}
+
+storecred() {
+    STORENAME="$1"
+
+    if $SHOWSTORING; then
+        echo "Storing condor credentials for $STORENAME" >&2
+    fi
+    (
+    echo "{"
+    echo "  \"mytoken\": \"$MYTOKEN\","
+    echo "  \"oidc_issuer\": \"$ISSUER\","
+    echo "  \"mytoken_server\": \"$MYTOKEN_SERVER\""
+    echo "}"
+    )|condor_store_cred add-oauth$STOREUSER -s "$@" -i - >$STOREOUT
+    if [ $? != 0 ]; then
+        fatal "Failed to store condor credentials for $STORENAME"
+    fi
+}
+
+# Invoke the in-process Python helper that performs the mytoken OIDC flow
+# (or returns the cached mytoken if still valid). The helper prints the
+# mytoken JWT to stdout on success, or an error message to stderr and
+# exits non-zero on failure.
+get_mytoken() {
+    local service="$1"
+    local issuer="$2"
+    local scope_arg="$3"
+    local audience_arg="$4"
+    local options_json="$5"
+
+    local gettoken_opts=""
+    if [ -n "$VERBOSE" ]; then
+        gettoken_opts="-v"
+    fi
+
+    CONDOR_MYTOKEN_SERVICE="$service" \
+    CONDOR_MYTOKEN_ISSUER="$issuer" \
+    CONDOR_MYTOKEN_SCOPE="$scope_arg" \
+    CONDOR_MYTOKEN_AUDIENCE="$audience_arg" \
+    CONDOR_MYTOKEN_OPTIONS="$options_json" \
+    CONDOR_MYTOKEN_CACHE="$MTOKEN-$service" \
+    python3 - "$gettoken_opts" <<'PYEOF'
+import sys, os, json, time, base64
+sys.path.append(os.environ.get('CONDOR_LIBEXEC', '/usr/libexec/condor'))
+try:
+    import htcondor2 as htcondor
+except ImportError:
+    htcondor = None
+
+def log(msg):
+    sys.stderr.write("condor_mytoken_storer: " + msg + "\n")
+    sys.stderr.flush()
+
+def verbose_log(msg):
+    if os.environ.get('CONDOR_MYTOKEN_VERBOSE'):
+        log(msg)
+
+# Lightweight JWT exp check (no signature verification; the mytoken server
+# will reject invalid tokens on use). Returns (exp, valid_bool).
+def jwt_exp(jwt):
+    try:
+        parts = jwt.split('.')
+        if len(parts) < 2:
+            return None, False
+        pad = '=' * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
+        return payload.get('exp'), True
+    except Exception:
+        return None, False
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ('-v', '-d'):
+        os.environ['CONDOR_MYTOKEN_VERBOSE'] = '1'
+    try:
+        import urllib.request, urllib.error
+    except ImportError:
+        log("python3 urllib unavailable")
+        return 1
+
+    if htcondor is None:
+        log("htcondor2 python bindings unavailable")
+        return 1
+
+    server = htcondor.param.get("MYTOKEN_SERVER_URL", "")
+    if not server:
+        log("MYTOKEN_SERVER_URL is not set in condor config")
+        return 1
+    server = server.rstrip('/')
+
+    issuer = os.environ.get("CONDOR_MYTOKEN_ISSUER", "")
+    if not issuer:
+        log("no oidc issuer given")
+        return 1
+    service = os.environ.get("CONDOR_MYTOKEN_SERVICE", "")
+    scope = os.environ.get("CONDOR_MYTOKEN_SCOPE", "")
+    audience = os.environ.get("CONDOR_MYTOKEN_AUDIENCE", "")
+    options_json = os.environ.get("CONDOR_MYTOKEN_OPTIONS", "")
+    cache = os.environ.get("CONDOR_MYTOKEN_CACHE", "")
+
+    # Try the cached mytoken first.
+    if cache and os.path.isfile(cache):
+        try:
+            with open(cache, 'r') as f:
+                cached = f.read().strip()
+            if cached:
+                exp, ok = jwt_exp(cached)
+                if ok and exp is not None and exp > time.time() + 60:
+                    verbose_log("Using cached mytoken from %s (exp=%d)" % (cache, exp))
+                    sys.stdout.write(cached)
+                    sys.stdout.flush()
+                    return 0
+                elif not ok:
+                    # Short mytoken (opaque) - can't check locally; trust the
+                    # cache and let the credmon/server reject it if dead.
+                    verbose_log("Using cached opaque mytoken from %s" % cache)
+                    sys.stdout.write(cached)
+                    sys.stdout.flush()
+                    return 0
+                else:
+                    verbose_log("Cached mytoken expired, re-bootstrapping")
+        except Exception as e:
+            verbose_log("Could not read cache %s: %s" % (cache, e))
+
+    # Build the oidc_flow request. Restrictions narrow the mytoken; we
+    # default to AT capability only and no rotation (the credmon is the
+    # sole caller of /token/access, but rotation is opt-in for safety).
+    req = {
+        "grant_type": "oidc_flow",
+        "oidc_flow": "authorization_code",
+        "oidc_issuer": issuer,
+        "client_type": "native",
+        "capabilities": ["AT"],
+    }
+    restrictions = {}
+    if scope:
+        restrictions["scope"] = scope
+    if audience:
+        restrictions["audience"] = audience
+    # Allow admin/user to inject extra restriction/rotation fields via
+    # SEC_CREDENTIAL_MYTOKEN_GETTOKEN_OPTS (parsed as JSON by the caller
+    # and passed through CONDOR_MYTOKEN_OPTIONS).
+    if options_json:
+        try:
+            extra = json.loads(options_json)
+            if isinstance(extra, dict):
+                if "restrictions" in extra and isinstance(extra["restrictions"], dict):
+                    restrictions.update(extra["restrictions"])
+                if "rotation" in extra and isinstance(extra["rotation"], dict):
+                    req["rotation"] = extra["rotation"]
+                if "capabilities" in extra and isinstance(extra["capabilities"], list):
+                    req["capabilities"] = extra["capabilities"]
+        except Exception as e:
+            log("Could not parse options JSON: %s" % e)
+            return 1
+    if restrictions:
+        req["restrictions"] = [restrictions]
+
+    # Optional admin-supplied extra fields for the request.
+    gettoken_opts = htcondor.param.get("SEC_CREDENTIAL_MYTOKEN_GETTOKEN_OPTS", "")
+    if gettoken_opts:
+        try:
+            extra = json.loads(gettoken_opts)
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if k not in req:
+                        req[k] = v
+        except Exception:
+            pass
+
+    url = server + "/api/v0/token/my"
+    data = json.dumps(req).encode("utf-8")
+
+    # Use the condor SSL CA settings for verification.
+    import ssl
+    cafile = htcondor.param.get("MYTOKEN_SERVER_CAFILE", htcondor.param.get("AUTH_SSL_CLIENT_CAFILE", ""))
+    cadir = htcondor.param.get("MYTOKEN_SERVER_CADIR", htcondor.param.get("AUTH_SSL_CLIENT_CADIR", ""))
+    ctx = ssl.create_default_context()
+    if cafile:
+        ctx.load_verify_locations(cafile=cafile)
+    if cadir:
+        ctx.load_verify_locations(capath=cadir)
+
+    def post(u, body):
+        r = urllib.request.Request(u, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(r, context=ctx, timeout=30) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        except Exception as e:
+            return -1, str(e)
+
+    status, body = post(url, data)
+    if status != 200:
+        log("mytoken /token/my request failed: HTTP %s %s" % (status, body))
+        return 1
+
+    resp = json.loads(body)
+    consent_uri = resp.get("consent_uri", "")
+    polling_code = resp.get("polling_code", "")
+    expires_in = resp.get("expires_in", 300)
+    interval = resp.get("interval", 5)
+
+    if not consent_uri or not polling_code:
+        log("mytoken server did not return consent_uri/polling_code: %s" % body)
+        return 1
+
+    # Tell the user to authenticate. Print to stderr so condor_submit shows it.
+    sys.stderr.write("\n")
+    sys.stderr.write("Authentication needed for %s\n" % service)
+    sys.stderr.write("Please open the following URL in a browser to authorize:\n")
+    sys.stderr.write("  %s\n" % consent_uri)
+    sys.stderr.write("This code will expire in %d seconds.\n" % int(expires_in))
+    sys.stderr.flush()
+
+    # Poll until the user completes the flow or the polling code expires.
+    deadline = time.time() + expires_in
+    poll_body = json.dumps({"grant_type": "polling_code", "polling_code": polling_code}).encode("utf-8")
+    while time.time() < deadline:
+        time.sleep(interval)
+        status, body = post(url, poll_body)
+        if status == 200:
+            resp = json.loads(body)
+            mytoken = resp.get("mytoken", "")
+            if not mytoken:
+                log("polling succeeded but no mytoken in response: %s" % body)
+                return 1
+            # Cache it.
+            if cache:
+                try:
+                    import tempfile, os
+                    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache) or "/tmp")
+                    with os.fdopen(fd, 'w') as f:
+                        f.write(mytoken)
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, cache)
+                except Exception as e:
+                    verbose_log("Could not write cache %s: %s" % (cache, e))
+            sys.stdout.write(mytoken)
+            sys.stdout.flush()
+            return 0
+        # Otherwise keep polling (authorization pending).
+    log("Timed out waiting for user authorization")
+    return 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+    return $?
+}
+
+for REQUEST; do
+    SHOWSTORING=false
+    if [ -n "$VERBOSE" ]; then
+        SHOWSTORING=true
+    fi
+    IFS="&" read -r -a PARTS <<< "$REQUEST"
+    SERVICE="${PARTS[0]}"
+    ISSUER="${SERVICE%_*}"
+    if [ "$SERVICE" != "$ISSUER" ]; then
+        ROLE="${SERVICE#*_}"
+        if [ "$SERVICE" != "${ISSUER}_$ROLE" ]; then
+            fatal "Only one underscore allowed in use_oauth_services name"
+        fi
+    fi
+    STOREOPTS=()
+    if [ -n "$SEC_CREDENTIAL_STORECRED_OPTS" ]; then
+        for OPT in $SEC_CREDENTIAL_STORECRED_OPTS; do
+            STOREOPTS+=($OPT)
+        done
+    fi
+    HANDLE=""
+    HANDLESERVICE=""
+    HANDLESTOREOPTS=("${STOREOPTS[@]}")
+    SCOPE=""
+    AUDIENCE=""
+    OPTIONS=""
+    for PART in "${PARTS[@]:1}"; do
+        VAL="${PART#*=}"
+        case "$PART" in
+            handle=*)
+                HANDLE="$VAL"
+                HANDLESERVICE="${SERVICE}_$HANDLE"
+                ;;
+            scopes=*)
+                HANDLESTOREOPTS+=("-S" "$VAL")
+                SCOPE="$VAL"
+                ;;
+            audience=*)
+                HANDLESTOREOPTS+=("-A" "$VAL")
+                AUDIENCE="$VAL"
+                ;;
+            options=*)
+                OPTIONS="$VAL"
+                ;;
+        esac
+    done
+
+    if [ -n "$SCOPE" -o -n "$AUDIENCE" ] && [ -z "$HANDLE" ]; then
+        fatal "reduced scopes or audience require a handle"
+    fi
+
+    # Read the mytoken server URL up front so we can include it in the stored
+    # credential and so failures are reported before the OIDC dance.
+    MYTOKEN_SERVER="`condor_config_val MYTOKEN_SERVER_URL 2>/dev/null`"
+    if [ -z "$MYTOKEN_SERVER" ]; then
+        fatal 'MYTOKEN_SERVER_URL is not set in condor config'
+    fi
+
+    verbose "Attempting to get mytoken for $SERVICE"
+    MYTOKEN="`get_mytoken "$SERVICE" "$ISSUER" "$SCOPE" "$AUDIENCE" "$OPTIONS"`"
+    if [ $? != 0 ]; then
+        fatal "Failed to obtain mytoken for $SERVICE"
+    fi
+
+    if [ -z "$MYTOKEN" ]; then
+        fatal "No mytoken returned for $SERVICE"
+    fi
+
+    # Store the parent credential if it is not already present in the credd.
+    if ! querycred $SERVICE "${STOREOPTS[@]}"; then
+        verbose "Storing parent mytoken for $SERVICE"
+        storecred $SERVICE "${STOREOPTS[@]}"
+    fi
+
+    # Copy the per-service cache to the generic cache location for
+    # backward-compat with tools that read $MTOKEN directly.
+    if [ -f "$MTOKEN-$SERVICE" ]; then
+        verbose "Copying $MTOKEN-$SERVICE to $MTOKEN"
+        TMPFILE="`mktemp $MTOKEN.XXXXXXXXXX`"
+        cat "$MTOKEN-$SERVICE" >"$TMPFILE"
+        chmod 600 "$TMPFILE"
+        mv "$TMPFILE" "$MTOKEN"
+    fi
+
+    # If a handle was requested, store a handle credential that references the
+    # parent's mytoken but carries the reduced scope/audience. The credmon
+    # passes scope/audience to /token/access; the mytoken server enforces the
+    # mytoken's restrictions, so the parent mytoken never needs to be weakened.
+    if [ -n "$HANDLE" ]; then
+        verbose "Storing handle $HANDLESERVICE (scope=$SCOPE audience=$AUDIENCE)"
+        if ! querycred $HANDLESERVICE "${HANDLESTOREOPTS[@]}"; then
+            # Re-store the parent JSON but with scope/audience injected by
+            # condor_store_cred via -S/-A (these become the .top scopes/
+            # audience fields read by the credmon).
+            (
+            echo "{"
+            echo "  \"mytoken\": \"$MYTOKEN\","
+            echo "  \"oidc_issuer\": \"$ISSUER\","
+            echo "  \"mytoken_server\": \"$MYTOKEN_SERVER\""
+            echo "}"
+            )|condor_store_cred add-oauth$STOREUSER -s "$HANDLESERVICE" "${HANDLESTOREOPTS[@]}" -i - >$STOREOUT
+            if [ $? != 0 ]; then
+                fatal "Failed to store condor credentials for $HANDLESERVICE"
+            fi
+        fi
+    fi
+done
