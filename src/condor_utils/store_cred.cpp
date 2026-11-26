@@ -485,23 +485,46 @@ OAUTH_STORE_CRED(const char *username, const unsigned char *cred, const int cred
 		return FAILURE_BAD_ARGS;
 	}
 
-	// Examine the credential contents to see if it looks like a Vault token.
-	// If it does, check if the Vault host is trusted.
-	// If TRUSTED_VAULT_HOSTS is unset, we trust all hosts.
-	bool is_vault_token = false;
-	std::string vault_url;
+	// Helper: check that the host in `url` is in the allow-list given by
+	// `knob`. If the knob is unset, all hosts are trusted. Returns false
+	// (after logging) if the host is untrusted.
+	auto trusted_host_check = [](const std::string& url, const char *knob, const char *what) -> bool {
+		std::string host;
+		std::string trusted_hosts_str;
+		param(trusted_hosts_str, knob, "");
+		std::vector trusted_hosts = split(trusted_hosts_str);
+		if (ParseURL(url, nullptr, &host, nullptr) && !trusted_hosts.empty()) {
+			if (!contains_anycase(trusted_hosts, host)) {
+				dprintf(D_ERROR, "Rejecting %s credential from untrusted host '%s'\n", what, host.c_str());
+				return false;
+			}
+		}
+		return true;
+	};
+
+	// Examine the credential contents to see if it looks like a Vault or
+	// MyToken credential (vault_url / mytoken_server). If it does, check
+	// the corresponding TRUSTED_*_HOSTS allow-list; if unset, we trust
+	// all hosts.
+	bool is_token_cred = false;
+	std::string token_url;
 	classad::StringViewLexerSource lexsrc(std::string_view((const char*)cred, (size_t)credlen));
 	ClassAd parsed_cred;
 	classad::ClassAdJsonParser parser;
-	if (parser.ParseClassAd(&lexsrc, parsed_cred) && parsed_cred.LookupString("vault_url", vault_url)) {
-		is_vault_token = true;
-		std::string vault_host;
-		std::string trusted_hosts_str;
-		param(trusted_hosts_str, "TRUSTED_VAULT_HOSTS", "");
-		std::vector trusted_hosts = split(trusted_hosts_str);
-		if (ParseURL(vault_url, nullptr, &vault_host, nullptr) && !trusted_hosts.empty()) {
-			if (!contains_anycase(trusted_hosts, vault_host)) {
-				dprintf(D_ERROR, "Rejecting vault token from untrusted host '%s'\n", vault_host.c_str());
+	bool parsed = parser.ParseClassAd(&lexsrc, parsed_cred);
+	if (parsed) {
+		const char *trusted_knob = nullptr;
+		const char *cred_type = nullptr;
+		if (parsed_cred.LookupString("vault_url", token_url)) {
+			trusted_knob = "TRUSTED_VAULT_HOSTS";
+			cred_type = "vault";
+		} else if (parsed_cred.LookupString("mytoken_server", token_url)) {
+			trusted_knob = "TRUSTED_MYTOKEN_HOSTS";
+			cred_type = "mytoken";
+		}
+		if (trusted_knob) {
+			is_token_cred = true;
+			if (!trusted_host_check(token_url, trusted_knob, cred_type)) {
 				return FAILURE_UNTRUSTED_HOST;
 			}
 		}
@@ -509,11 +532,11 @@ OAUTH_STORE_CRED(const char *username, const unsigned char *cred, const int cred
 
 	// Should we write a .top file or a .use file?
 	// First, see if the client tells us
-	// Second, see if it looks like a Vault credential
+	// Second, see if it looks like a Vault or MyToken credential
 	// Finally, see if the service name belongs to a CredMon in config
 	bool use_top_file = true;
 	if (!ad || !ad->LookupBool(ATTR_NEED_REFRESH, use_top_file)) {
-		if (is_vault_token) {
+		if (is_token_cred) {
 			use_top_file = true;
 		} else {
 			CredSorter sorter;
@@ -2830,6 +2853,20 @@ void CredSorter::Init()
 	if (param(storer, "SEC_CREDENTIAL_STORER")) {
 		m_vault_enabled = true;
 	}
+	// If neither MYTOKEN_CREDMON_PROVIDER_NAMES nor
+	// SEC_CREDENTIAL_MYTOKEN_STORER is set, then assume there are no
+	// MyToken tokens.
+	m_mytoken_names.clear();
+	m_mytoken_enabled = false;
+	if (param(m_mytoken_names, "MYTOKEN_CREDMON_PROVIDER_NAMES")) {
+		m_mytoken_enabled = true;
+		if (m_mytoken_names == "*") {
+			m_mytoken_names.clear();
+		}
+	}
+	if (param(storer, "SEC_CREDENTIAL_MYTOKEN_STORER")) {
+		m_mytoken_enabled = true;
+	}
 }
 
 CredSorter::CredType CredSorter::Sort(const std::string& cred_name) const
@@ -2863,10 +2900,18 @@ CredSorter::CredType CredSorter::Sort(const std::string& cred_name) const
 			return PelicanType;
 		}
 	}
+	for (const auto& str: StringTokenIterator(m_mytoken_names)) {
+		if (cred_name == str) {
+			return MyTokenType;
+		}
+	}
 	formatstr(param_name, "%s_CLIENT_ID", cred_name.c_str());
 	bool client_id_defined = param(param_val, param_name.c_str());
 	if (m_oauth2_names.empty() && client_id_defined) {
 		return OAuth2Type;
+	}
+	if (m_mytoken_enabled && m_mytoken_names.empty() && !client_id_defined) {
+		return MyTokenType;
 	}
 	if (m_vault_enabled && m_vault_names.empty() && !client_id_defined) {
 		return VaultType;
@@ -2879,6 +2924,7 @@ const char *CredSorter::StorerMode(CredType type)
 	switch (type) {
 	case VaultType:   return "vault";
 	case PelicanType: return "pelican";
+	case MyTokenType: return "mytoken";
 	default:          return nullptr;
 	}
 }

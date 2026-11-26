@@ -611,6 +611,10 @@ CredDaemon::check_creds_handler( int, Stream* s)
 				formatstr(URL, "ERROR: Vault credential '%s' is missing.", service.c_str());
 				goto bail;
 				break;
+			case CredSorter::MyTokenType:
+				formatstr(URL, "ERROR: Mytoken credential '%s' is missing.", service.c_str());
+				goto bail;
+				break;
 			default:
 				formatstr(URL, "ERROR: Credential '%s' of unknown type is missing.", service.c_str());
 				goto bail;

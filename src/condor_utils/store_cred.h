@@ -189,7 +189,7 @@ class CredSorter
 	CredSorter() { Init(); }
 	void Init();
 
-	enum CredType { OAuth2Type, LocalIssuerType, LocalClientType, VaultType, PelicanType, UnknownType };
+	enum CredType { OAuth2Type, LocalIssuerType, LocalClientType, VaultType, PelicanType, MyTokenType, UnknownType };
 
 	CredType Sort(const std::string& cred_name) const;
 
@@ -204,7 +204,9 @@ class CredSorter
 	std::string m_oauth2_names;
 	std::string m_vault_names;
 	std::string m_pelican_names;
+	std::string m_mytoken_names;
 	bool m_vault_enabled{false};
+	bool m_mytoken_enabled{false};
 };
 
 #endif // STORE_CRED_H
