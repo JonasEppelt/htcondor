@@ -472,6 +472,21 @@ of condor-credmon-vault when concurrent support is needed.
 
 
 #######################
+%package credmon-mytoken
+Summary: Mytoken credmon storer for HTCondor
+Group: Applications/System
+Requires: %name = %version-%release
+Requires: condor-credmon-local = %{version}-%{release}
+Requires: python3-urllib3
+
+%description credmon-mytoken
+The Mytoken credmon storer bootstraps mytoken credentials (brokered OIDC
+access tokens) via a mytoken server and stores them in the credd for use
+by the unified condor_credmon_oauth daemon. Install this package on submit
+machines that request mytoken-based credentials in their submit files.
+
+
+#######################
 %package -n minicondor
 Summary: Configuration for a single-node HTCondor
 BuildArch: noarch
@@ -774,6 +789,9 @@ mv %{buildroot}/usr/share/doc/condor-%{version}/examples/condor_credmon_oauth/RE
 
 # Move vault credmon config file out of examples and into config.d
 mv %{buildroot}/usr/share/doc/condor-%{version}/examples/condor_credmon_oauth/config/condor/40-vault-credmon.conf %{buildroot}/%{_sysconfdir}/condor/config.d/40-vault-credmon.conf
+
+# Move mytoken credmon config file out of examples and into config.d
+mv %{buildroot}/usr/share/doc/condor-%{version}/examples/condor_credmon_oauth/config/condor/40-mytoken-credmon.conf %{buildroot}/%{_sysconfdir}/condor/config.d/40-mytoken-credmon.conf
 
 # install tmpfiles.d/condor.conf
 mkdir -p %{buildroot}%{_tmpfilesdir}
@@ -1306,6 +1324,11 @@ rm -rf %{buildroot}
 %files credmon-multi
 %_bindir/condor_credential_storer
 %_bindir/condor_vault_storer
+
+%files credmon-mytoken
+%doc examples/condor_credmon_oauth
+%_bindir/condor_mytoken_storer
+%config(noreplace) %_sysconfdir/condor/config.d/40-mytoken-credmon.conf
 
 %files -n minicondor
 %config(noreplace) %_sysconfdir/condor/config.d/00-minicondor

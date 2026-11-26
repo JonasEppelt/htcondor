@@ -70,6 +70,7 @@ usr/bin/condor_userprio
 usr/bin/condor_vacate
 usr/bin/condor_vacate_job
 usr/bin/condor_vault_storer
+usr/bin/condor_mytoken_storer
 usr/bin/condor_version
 usr/bin/condor_wait
 usr/bin/condor_watch_q
