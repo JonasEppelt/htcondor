@@ -38,10 +38,42 @@ def is_valid_provider_name(provider_name: str) -> bool:
     """
     if provider_name == "*":
         return True
-    allow_special_chars = htcondor.param.get("CREDMON_ALLOW_SPECIAL_CHAR_NAMES", False) is True
+    allow_special_chars = (
+        htcondor.param.get("CREDMON_ALLOW_SPECIAL_CHAR_NAMES", False) is True
+    )
     if allow_special_chars:
         return True
     return VALID_PROVIDER_NAME_CHARS_RE.match(provider_name) is not None
+
+
+# Map each credmon to the config knobs that define the provider names it
+# is responsible for. Used to decide whether a token found in the credmon
+# directory belongs to a different credmon.
+CREDMON_PROVIDER_KNOBS = {
+    "local": ("LOCAL_CREDMON_PROVIDER_NAME", "LOCAL_CREDMON_PROVIDER_NAMES"),
+    "oauth2": ("OAUTH2_CREDMON_PROVIDER_NAMES",),
+    "client": ("CLIENT_CREDMON_PROVIDER_NAMES",),
+    "vault": ("VAULT_CREDMON_PROVIDER_NAMES",),
+    "pelican": ("PELICAN_CREDMON_PROVIDER_NAMES",),
+    "mytoken": ("MYTOKEN_CREDMON_PROVIDER_NAMES",),
+}
+
+
+def is_claimed_by_other_credmon(provider_name, own_credmon_name):
+    """
+    Check whether a provider name is claimed by a credmon other than
+    own_credmon_name (e.g. "vault", "mytoken") via one of its provider
+    name config knobs.
+    """
+    for credmon, knobs in CREDMON_PROVIDER_KNOBS.items():
+        if credmon == own_credmon_name:
+            continue
+        for knob in knobs:
+            if provider_name in re.compile(r"[\s,]+").split(
+                htcondor.param.get(knob, "")
+            ):
+                return True
+    return False
 
 
 def parse_args(daemon_name="CREDMON_OAUTH"):
@@ -51,11 +83,24 @@ def parse_args(daemon_name="CREDMON_OAUTH"):
     :return: argparse.Namespace object containing arugment values
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--name", "-n", dest="daemon_name", default=daemon_name, help="Credmon daemon name (default: %(default)s)")
+    parser.add_argument(
+        "--name",
+        "-n",
+        dest="daemon_name",
+        default=daemon_name,
+        help="Credmon daemon name (default: %(default)s)",
+    )
     parser.add_argument("--cred-dir", "-c", help="Path to credential directory")
     parser.add_argument("--log-file", "-l", help="Path to log file")
-    parser.add_argument("--debug", "-d", action="store_true", help="Set log level to DEBUG")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Print log to stderr. Equivalent to the -debug flag in other HTCondor tools.")
+    parser.add_argument(
+        "--debug", "-d", action="store_true", help="Set log level to DEBUG"
+    )
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Print log to stderr. Equivalent to the -debug flag in other HTCondor tools.",
+    )
     args = parser.parse_args()
 
     # Daemon name should be all uppercase to match other daemons
@@ -75,22 +120,33 @@ class HTCondorLogger:
             self.subdaemon = "{0}: ".format(subdaemon)
 
     def debug(self, msg, *mvars):
-        htcondor.log(htcondor.LogLevel.Always | htcondor.LogLevel.Verbose, self.subdaemon + msg % mvars)
+        htcondor.log(
+            htcondor.LogLevel.Always | htcondor.LogLevel.Verbose,
+            self.subdaemon + msg % mvars,
+        )
 
     def info(self, msg, *mvars):
         htcondor.log(htcondor.LogLevel.Always, self.subdaemon + msg % mvars)
 
     def warning(self, msg, *mvars):
-        htcondor.log(htcondor.LogLevel.Always, "WARNING: {0}".format(self.subdaemon + msg % mvars))
+        htcondor.log(
+            htcondor.LogLevel.Always,
+            "WARNING: {0}".format(self.subdaemon + msg % mvars),
+        )
 
     def error(self, msg, *mvars):
         htcondor.log(htcondor.LogLevel.Error, self.subdaemon + msg % mvars)
 
     def exception(self, msg, *mvars):
-        htcondor.log(htcondor.LogLevel.Error, "{0}\n{1}".format(self.subdaemon + msg % mvars, traceback.format_exc()))
+        htcondor.log(
+            htcondor.LogLevel.Error,
+            "{0}\n{1}".format(self.subdaemon + msg % mvars, traceback.format_exc()),
+        )
 
 
-def setup_logging(daemon_name, subdaemon=None, log_file=None, debug=False, verbose=False, **kwargs):
+def setup_logging(
+    daemon_name, subdaemon=None, log_file=None, debug=False, verbose=False, **kwargs
+):
     """
     Set up logging
 
@@ -111,8 +167,10 @@ def setup_logging(daemon_name, subdaemon=None, log_file=None, debug=False, verbo
         htcondor.enable_debug()
 
     if log_file is None:
-        log_file = htcondor.param.get("{0}_LOG".format(daemon_name),
-            os.path.join(htcondor.param["LOG"], "{0}Log".format(camelize(daemon_name))))
+        log_file = htcondor.param.get(
+            "{0}_LOG".format(daemon_name),
+            os.path.join(htcondor.param["LOG"], "{0}Log".format(camelize(daemon_name))),
+        )
 
     # Explicitly set the log path so HTCondor doesn't write to ToolLog
     htcondor.param["{0}_LOG".format(daemon_name)] = log_file
@@ -126,9 +184,16 @@ def setup_logging(daemon_name, subdaemon=None, log_file=None, debug=False, verbo
         # Exit and notify the condor_master if not running with -verbose
         if not verbose:
             htcondor.enable_debug()
-            htcondor.log(htcondor.LogLevel.Error, "Could not open log file: {0}".format(str(err)))
-            sys.exit(44)  # 44 is the magic number to tell condor_master about logging errors
-        htcondor.log(htcondor.LogLevel.Always, "WARNING: Could not open log file: {0}".format(str(err)))
+            htcondor.log(
+                htcondor.LogLevel.Error, "Could not open log file: {0}".format(str(err))
+            )
+            sys.exit(
+                44
+            )  # 44 is the magic number to tell condor_master about logging errors
+        htcondor.log(
+            htcondor.LogLevel.Always,
+            "WARNING: Could not open log file: {0}".format(str(err)),
+        )
     else:
         htcondor.enable_log()
 
@@ -142,9 +207,9 @@ def atomic_output(file_contents, output_fname, mode=stat.S_IRUSR):
     """
     dir_name, file_name = os.path.split(output_fname)
 
-    tmp_fd, tmp_file_name = tempfile.mkstemp(dir = dir_name, prefix=file_name)
+    tmp_fd, tmp_file_name = tempfile.mkstemp(dir=dir_name, prefix=file_name)
     try:
-        with os.fdopen(tmp_fd, 'wb') as fp:
+        with os.fdopen(tmp_fd, "wb") as fp:
             fp.write(file_contents)
 
         # atomically move new tokens in place
@@ -165,8 +230,12 @@ def create_credentials(args):
 
     logger = setup_logging(**vars(args))
 
-    private_keyfile = htcondor.param.get("LOCAL_CREDMON_PRIVATE_KEY", "/etc/condor/scitokens-private.pem")
-    public_keyfile = htcondor.param.get("LOCAL_CREDMON_PUBLIC_KEY", "/etc/condor/scitokens.pem")
+    private_keyfile = htcondor.param.get(
+        "LOCAL_CREDMON_PRIVATE_KEY", "/etc/condor/scitokens-private.pem"
+    )
+    public_keyfile = htcondor.param.get(
+        "LOCAL_CREDMON_PUBLIC_KEY", "/etc/condor/scitokens.pem"
+    )
 
     try:
         fd = os.open(private_keyfile, os.O_CREAT | os.O_EXCL, 0o700)
@@ -177,35 +246,37 @@ def create_credentials(args):
     # We are the exclusive owner of the private keyfile; we must either
     # succeed or fail and delete the keyfile.
     try:
-        private_key = ec.generate_private_key(
-            ec.SECP256R1(),
-            backend=default_backend()
-        )
+        private_key = ec.generate_private_key(ec.SECP256R1(), backend=default_backend())
         public_key = private_key.public_key()
 
         private_pem = private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption()
+            encryption_algorithm=serialization.NoEncryption(),
         )
         atomic_output(private_pem, private_keyfile, mode=0o600)
 
         public_pem = public_key.public_bytes(
             encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
         atomic_output(public_pem, public_keyfile, mode=0o644)
-        logger.info("Successfully creeated a new credential for local credmon at %s", private_keyfile)
+        logger.info(
+            "Successfully creeated a new credential for local credmon at %s",
+            private_keyfile,
+        )
     except:
-        logger.exception("Failed to create a default private/public keypair; local credmon functionality may not work.")
+        logger.exception(
+            "Failed to create a default private/public keypair; local credmon functionality may not work."
+        )
         os.unlink(private_keyfile)
         raise
     finally:
         os.close(fd)
 
 
-def get_cred_dir(cred_dir = None):
-    '''
+def get_cred_dir(cred_dir=None):
+    """
     Detects the path for the credential directory from the condor_config,
     makes sure the credential directory exists with the correct permissions,
     and returns the path to the credential directory. Instead of detecting the
@@ -214,33 +285,58 @@ def get_cred_dir(cred_dir = None):
 
     :param cred_dir: Path to custom credential directory
     :return: Path to the credential directory
-    '''
+    """
 
     # Get the location of the credential directory
-    if (cred_dir is None) and (htcondor is not None) and (
-            ('SEC_CREDENTIAL_DIRECTORY' in htcondor.param) or
-            ('SEC_CREDENTIAL_DIRECTORY_OAUTH' in htcondor.param)
-            ):
-        cred_dir = htcondor.param.get('SEC_CREDENTIAL_DIRECTORY_OAUTH', htcondor.param.get('SEC_CREDENTIAL_DIRECTORY'))
+    if (
+        (cred_dir is None)
+        and (htcondor is not None)
+        and (
+            ("SEC_CREDENTIAL_DIRECTORY" in htcondor.param)
+            or ("SEC_CREDENTIAL_DIRECTORY_OAUTH" in htcondor.param)
+        )
+    ):
+        cred_dir = htcondor.param.get(
+            "SEC_CREDENTIAL_DIRECTORY_OAUTH",
+            htcondor.param.get("SEC_CREDENTIAL_DIRECTORY"),
+        )
     elif cred_dir is not None:
         pass
     else:
-        raise RuntimeError('The credential directory must be specified in condor_config as SEC_CREDENTIAL_DIRECTORY_OAUTH or passed as an argument')
+        raise RuntimeError(
+            "The credential directory must be specified in condor_config as SEC_CREDENTIAL_DIRECTORY_OAUTH or passed as an argument"
+        )
 
     # Create the credential directory if it doesn't exist
     if not os.path.exists(cred_dir):
-        os.makedirs(cred_dir,
-                        (stat.S_ISGID | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IWGRP | stat.S_IXGRP))
+        os.makedirs(
+            cred_dir,
+            (
+                stat.S_ISGID
+                | stat.S_IRUSR
+                | stat.S_IWUSR
+                | stat.S_IXUSR
+                | stat.S_IRGRP
+                | stat.S_IWGRP
+                | stat.S_IXGRP
+            ),
+        )
 
     # Make sure the permissions on the credential directory are correct
     try:
-        if (os.stat(cred_dir).st_mode & (stat.S_IROTH | stat.S_IWOTH | stat.S_IXOTH)):
-            raise RuntimeError('The credential directory is readable and/or writable by others.')
+        if os.stat(cred_dir).st_mode & (stat.S_IROTH | stat.S_IWOTH | stat.S_IXOTH):
+            raise RuntimeError(
+                "The credential directory is readable and/or writable by others."
+            )
     except OSError:
-        raise RuntimeError('The credmon cannot verify the permissions of the credential directory.')
+        raise RuntimeError(
+            "The credmon cannot verify the permissions of the credential directory."
+        )
     if not os.access(cred_dir, (os.R_OK | os.W_OK | os.X_OK)):
-        raise RuntimeError('The credmon does not have access to the credential directory.')
-        
+        raise RuntimeError(
+            "The credmon does not have access to the credential directory."
+        )
+
     return cred_dir
 
 
@@ -254,24 +350,27 @@ def drop_pid(cred_dir):
         pid_fd.write("{0}".format(curr_pid))
     return
 
+
 def credmon_incomplete(cred_dir):
     """
     Remove CREDMON_COMPLETE
     """
     # Arguably we should check for uptime, but it's just aklog that
     # occurs as a result, so no premature optimisation
-    complete_name = os.path.join(cred_dir, 'CREDMON_COMPLETE')
+    complete_name = os.path.join(cred_dir, "CREDMON_COMPLETE")
     if os.path.isfile(complete_name):
         os.unlink(complete_name)
+
 
 def credmon_complete(cred_dir):
     """
     Touch CREDMON_COMPLETE
     """
-    complete_name = os.path.join(cred_dir, 'CREDMON_COMPLETE')
-    with open(complete_name, 'a'):
+    complete_name = os.path.join(cred_dir, "CREDMON_COMPLETE")
+    with open(complete_name, "a"):
         os.utime(complete_name, None)
     return
+
 
 def atomic_rename(tmp_file, target_file, mode=stat.S_IRUSR):
     """
@@ -285,9 +384,10 @@ def atomic_rename(tmp_file, target_file, mode=stat.S_IRUSR):
     :return: Whether the chmod/rename was successful.
     :rtype: bool
     """
-    
+
     os.chmod(tmp_file, mode)
     os.rename(tmp_file, target_file)
+
 
 def atomic_output_json(output_object, output_fname):
     """
@@ -303,9 +403,9 @@ def atomic_output_json(output_object, output_fname):
 
     dir_name, file_name = os.path.split(output_fname)
 
-    tmp_fd, tmp_file_name = tempfile.mkstemp(dir = dir_name, prefix=file_name)
+    tmp_fd, tmp_file_name = tempfile.mkstemp(dir=dir_name, prefix=file_name)
     try:
-        with os.fdopen(tmp_fd, 'w') as fp:
+        with os.fdopen(tmp_fd, "w") as fp:
             json.dump(output_object, fp)
 
         # atomically move new tokens in place
@@ -317,6 +417,7 @@ def atomic_output_json(output_object, output_fname):
         except OSError:
             pass
 
+
 def generate_secret_key():
     """
     Return a secret key that is common across all sessions
@@ -326,9 +427,12 @@ def generate_secret_key():
     # exception text for diagnostics; the actual key bytes (current_key/new_key)
     # are never logged. The `# lgtm[...]` tags suppress CodeQL's name-based
     # clear-text-logging false positives on those lines.
-    cred_dir = htcondor.param.get("SEC_CREDENTIAL_DIRECTORY_OAUTH",
-                    htcondor.param.get("SEC_CREDENTIAL_DIRECTORY",
-                        "/var/lib/condor/oauth_credentials"))
+    cred_dir = htcondor.param.get(
+        "SEC_CREDENTIAL_DIRECTORY_OAUTH",
+        htcondor.param.get(
+            "SEC_CREDENTIAL_DIRECTORY", "/var/lib/condor/oauth_credentials"
+        ),
+    )
     keyfile = os.path.join(cred_dir, "wsgi_session_key")
 
     # Create the secret key file, if possible, with read-only permissions, if it doesn't exist
@@ -337,15 +441,23 @@ def generate_secret_key():
     except OSError as os_error:
         # An exception will be thrown if the file already exists, and that's fine and good.
         if os_error.errno != errno.EEXIST:
-            sys.stderr.write("Unable to access WSGI session key at {0} ({1}); will use a non-persistent key.\n".format(keyfile, str(os_error)))  # lgtm[py/clear-text-logging-sensitive-data]
+            sys.stderr.write(
+                "Unable to access WSGI session key at {0} ({1}); will use a non-persistent key.\n".format(
+                    keyfile, str(os_error)
+                )
+            )  # lgtm[py/clear-text-logging-sensitive-data]
             return os.urandom(16)
 
     # Open the secret key file.
     try:
-        with open(keyfile, 'rb') as f:
+        with open(keyfile, "rb") as f:
             current_key = f.read(24)
     except IOError as e:
-        sys.stderr.write("Unable to access WSGI session key at {0} ({1}); will use a non-persistent key.\n".format(keyfile, str(e)))  # lgtm[py/clear-text-logging-sensitive-data]
+        sys.stderr.write(
+            "Unable to access WSGI session key at {0} ({1}); will use a non-persistent key.\n".format(
+                keyfile, str(e)
+            )
+        )  # lgtm[py/clear-text-logging-sensitive-data]
         return os.urandom(16)
 
     # Make sure the key string isn't empty or truncated.
@@ -358,8 +470,16 @@ def generate_secret_key():
     try:
         # Use atomic output so the file is only ever read-only
         atomic_output(new_key, keyfile, stat.S_IRUSR)
-        sys.stderr.write("Successfully created a new persistent WSGI session key for scitokens-credmon application at {0}.\n".format(keyfile))  # lgtm[py/clear-text-logging-sensitive-data]
+        sys.stderr.write(
+            "Successfully created a new persistent WSGI session key for scitokens-credmon application at {0}.\n".format(
+                keyfile
+            )
+        )  # lgtm[py/clear-text-logging-sensitive-data]
     except Exception as e:
-        sys.stderr.write("Failed to atomically create a new persistent WSGI session key at {0} ({1}); will use a transient one.\n".format(keyfile, str(e)))  # lgtm[py/clear-text-logging-sensitive-data]
+        sys.stderr.write(
+            "Failed to atomically create a new persistent WSGI session key at {0} ({1}); will use a transient one.\n".format(
+                keyfile, str(e)
+            )
+        )  # lgtm[py/clear-text-logging-sensitive-data]
         return new_key
     return new_key
